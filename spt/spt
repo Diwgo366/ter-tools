@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""
+spt - Control de Spotify desde la terminal
+h      help
+"""
+
+import sys
+import time
+import signal
+import threading
+import re
+
+import dbus
+
+SPOTIFY_MPRIS = "org.mpris.MediaPlayer2.spotify"
+SPOTIFY_PATH = "/org/mpris/MediaPlayer2"
+SPOTIFY_IFACE_PLAYER = "org.mpris.MediaPlayer2.Player"
+SPOTIFY_IFACE_PROPS = "org.freedesktop.DBus.Properties"
+
+CLEAR = "\033[2J\033[H"
+HIDE = "\033[?25l"
+SHOW = "\033[?25h"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+REV = "\033[7m"
+RESET = "\033[0m"
+
+NF_PLAY = "\uf04b"
+NF_PAUSE = "\uf04c"
+NF_MUTED = "\uf026"
+NF_UNMUTED = "\uf028"
+NF_ELIPSIS = "\u2026"
+
+BOX_H = "\u2500"
+BOX_HH = "\u2501"
+BOX_V = "\u2502"
+BOX_TL = "\u250c"
+BOX_TR = "\u2510"
+BOX_BL = "\u2514"
+BOX_BR = "\u2518"
+
+
+def trunc(t, w):
+    if not t:
+        return ""
+    return t if len(t) <= w else t[:w-1] + NF_ELIPSIS
+
+
+def fmt_time(ms):
+    s = int(ms // 1000)
+    return f"{s//60}:{s%60:02d}"
+
+
+def wlen(s):
+    return len(re.sub(r'\033\[[0-9;]*m', '', s))
+
+
+class SpotifyMPRIS:
+    def __init__(self):
+        self._connected = False
+
+    def connect(self):
+        try:
+            bus = dbus.SessionBus()
+            obj = bus.get_object(SPOTIFY_MPRIS, SPOTIFY_PATH)
+            self._props = dbus.Interface(obj, SPOTIFY_IFACE_PROPS)
+            self._player = dbus.Interface(obj, SPOTIFY_IFACE_PLAYER)
+            self._connected = True
+        except:
+            self._connected = False
+
+    def get(self, iface, prop):
+        if not self._connected:
+            self.connect()
+            if not self._connected:
+                return None
+        try:
+            return self._props.Get(iface, prop)
+        except:
+            return None
+
+    def playback(self):
+        s = self.get(SPOTIFY_IFACE_PLAYER, "PlaybackStatus")
+        if s is None:
+            return None
+        md = self.get(SPOTIFY_IFACE_PLAYER, "Metadata")
+        if md is None:
+            return None
+        pos = self.get(SPOTIFY_IFACE_PLAYER, "Position") or 0
+        return {
+            "playing": s == "Playing",
+            "title": str(md.get("xesam:title", "")),
+            "artist": ", ".join(str(a) for a in md.get("xesam:artist", [])),
+            "length_us": int(md.get("mpris:length", 0)),
+            "progress_ms": int(pos) // 1000,
+        }
+
+    def pp(self):
+        if not self._player:
+            return
+        try:
+            self._player.PlayPause()
+        except:
+            pass
+
+    def nxt(self):
+        if not self._player:
+            return
+        try:
+            self._player.Next()
+        except:
+            pass
+
+    def prv(self):
+        if not self._player:
+            return
+        try:
+            self._player.Previous()
+        except:
+            pass
+
+    def get_vol(self):
+        try:
+            v = self.get(SPOTIFY_IFACE_PLAYER, "Volume")
+            return float(v) if v is not None else None
+        except:
+            return None
+
+    def set_vol(self, v):
+        try:
+            self._props.Set(SPOTIFY_IFACE_PLAYER, "Volume", dbus.Double(v))
+        except:
+            pass
+
+
+class KeyReader:
+    def __init__(self):
+        self._key = None
+        self._lock = threading.Lock()
+        self._run = True
+        self.ok = False
+
+    def start(self):
+        try:
+            import termios, tty
+            self._fd = sys.stdin.fileno()
+            self._old = termios.tcgetattr(self._fd)
+            tty.setcbreak(self._fd)
+            self.ok = True
+            t = threading.Thread(target=self._loop, daemon=True)
+            t.start()
+        except:
+            pass
+
+    def stop(self):
+        self._run = False
+        if self.ok and hasattr(self, '_old') and self._old:
+            try:
+                import termios
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old)
+            except:
+                pass
+
+    def _loop(self):
+        import select
+        while self._run:
+            if select.select([sys.stdin], [], [], 0.1)[0]:
+                with self._lock:
+                    self._key = sys.stdin.read(1)
+
+    def get(self):
+        with self._lock:
+            k = self._key
+            if k:
+                self._key = None
+            return k
+
+
+def tw():
+    try:
+        import shutil
+        return shutil.get_terminal_size()
+    except:
+        return (80, 24)
+
+
+def box_line(text, w):
+    return f"{BOX_V} {text}{' ' * (w - 3 - wlen(text))}{BOX_V}"
+
+
+def make_bar(fill, total, w):
+    p = int((fill / max(total, 1)) * w) if total > 0 else 0
+    return f"{BOX_HH * p}{BOX_H * (w - p)}"
+
+
+def tui(spot):
+    run = True
+    muted = False
+    prev_vol = 1.0
+
+    def stop(s, f):
+        nonlocal run
+        run = False
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+
+    key = KeyReader()
+    key.start()
+    sys.stdout.write(CLEAR + HIDE)
+
+    try:
+        while run:
+            w, h = tw()
+            pb = spot.playback()
+            rows = []
+
+            if pb and pb.get("title"):
+                dur = pb["length_us"] // 1000
+                playing = pb["playing"]
+                title = pb["title"]
+                artist = pb["artist"]
+                prog = pb["progress_ms"]
+
+                rows.append(f"{BOX_TL}{BOX_H * (w-2)}{BOX_TR}")
+                rows.append(box_line(f"{BOLD}{trunc(title, w-10)}{RESET}", w))
+                rows.append(box_line(f"{DIM}{trunc(artist, w-10)}{RESET}", w))
+                rows.append(box_line("", w))
+
+                t1 = fmt_time(prog)
+                t2 = fmt_time(dur)
+                vol = spot.get_vol()
+                vol_icon = f"{NF_MUTED} {int(vol * 100)}%" if muted else f"{NF_UNMUTED} {int(vol * 100)}%"
+                vol_icon = f" {vol_icon}" if vol is not None else ""
+                play_icon = NF_PLAY if playing else NF_PAUSE
+                suffix = f"{t2}  {play_icon}{vol_icon}"
+
+                bar_w = max(5, w - len(t1) - wlen(suffix) - 6)
+                bar = make_bar(prog, dur, bar_w)
+                rows.append(box_line(f"{t1} {bar} {suffix}", w))
+                rows.append(f"{BOX_BL}{BOX_H * (w-2)}{BOX_BR}")
+            else:
+                for msg in ("Spotify no detectado", "Abre Spotify Desktop y reproduce algo"):
+                    pad = (w - len(msg)) // 2
+                    rows.append(f"{DIM}{' ' * pad}{msg}{RESET}")
+
+            vpad = max(0, (h - len(rows)) // 2)
+            out = [""] * vpad + rows
+            sys.stdout.write("\033[H\033[J" + "\n".join(out))
+
+            k = key.get()
+            if k == "q":
+                break
+            elif k == " ":
+                spot.pp()
+            elif k == "n":
+                spot.nxt()
+            elif k == "b":
+                spot.prv()
+            elif k == "m":
+                v = spot.get_vol()
+                if v is not None:
+                    if muted:
+                        spot.set_vol(prev_vol)
+                    else:
+                        prev_vol = v
+                        spot.set_vol(0.0)
+                    muted = not muted
+            elif k in ("+", "="):
+                v = spot.get_vol()
+                if v is not None:
+                    muted = False
+                    spot.set_vol(min(1.0, v + 0.05))
+            elif k == "-":
+                v = spot.get_vol()
+                if v is not None:
+                    v = max(0.0, v - 0.05)
+                    spot.set_vol(v)
+                    muted = v == 0.0
+            elif k == "h":
+                sys.stdout.write(SHOW)
+                sys.stdout.write("\033[H\033[J")
+                print("  h        this help")
+                print("  SPACE    play/pause")
+                print("  n        next")
+                print("  b        prev")
+                print("  +/=      volume up")
+                print("  -        volume down")
+                print("  m        mute")
+                print("  q        quit")
+                sys.stdout.write("\nPresiona cualquier tecla para continuar...")
+                while key.get() is None:
+                    time.sleep(0.1)
+                sys.stdout.write(CLEAR + HIDE)
+
+            time.sleep(0.15)
+
+    finally:
+        key.stop()
+        sys.stdout.write(SHOW + "\n")
+
+
+def main():
+    spot = SpotifyMPRIS()
+    spot.connect()
+    tui(spot)
+
+
+if __name__ == "__main__":
+    main()
