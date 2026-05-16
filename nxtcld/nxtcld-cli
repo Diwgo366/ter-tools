@@ -1,0 +1,363 @@
+#!/usr/bin/env bash
+
+# Nextcloud Management Tool - CLI
+# Herramienta personalizada para gestionar Nextcloud con HTTPS y Tailscale
+
+set -euo pipefail
+
+NEXTCLOUD_DIR="$HOME/nextcloud"
+CONFIG_FILE="$NEXTCLOUD_DIR/config/config.php"
+APACHE_ERROR_LOG="/var/log/apache2/error.log"
+TAILSCALE_HOST="diego-server.tail76df40.ts.net"
+
+# Colores para output
+RED=$'\033[0;31m'
+GREEN=$'\033[0;32m'
+YELLOW=$'\033[1;33m'
+BLUE=$'\033[0;34m'
+CYAN=$'\033[0;36m'
+NC=$'\033[0m'
+
+# Funciones auxiliares
+print_header() {
+    echo -e "${BLUE}=== $1 ===${NC}"
+}
+
+print_success() {
+    echo -e "${GREEN}✓ $1${NC}"
+}
+
+print_error() {
+    echo -e "${RED}✗ $1${NC}"
+}
+
+print_warning() {
+    echo -e "${YELLOW}⚠ $1${NC}"
+}
+
+print_info() {
+    echo -e "${BLUE}ℹ $1${NC}"
+}
+
+# ---------- HELP ----------
+function help_menu() {
+    print_header "Nextcloud Management Tool"
+    echo ""
+    echo -e "  ${YELLOW}COMANDOS PRINCIPALES:${NC}"
+    echo -e "    ${CYAN}ncld on${NC}              - Iniciar Nextcloud"
+    echo -e "    ${CYAN}ncld off${NC}             - Detener Nextcloud"
+    echo -e "    ${CYAN}ncld status${NC}          - Ver estado de Apache"
+    echo -e "    ${CYAN}ncld restart${NC}         - Reiniciar Nextcloud"
+    echo ""
+    echo -e "  ${YELLOW}GESTIÓN Y LOGS:${NC}"
+    echo -e "    ${CYAN}ncld logs [N]${NC}        - Ver últimos N errores (default: 50)"
+    echo -e "    ${CYAN}ncld config${NC}          - Editar configuración"
+    echo -e "    ${CYAN}ncld info${NC}            - Información del sistema"
+    echo -e "    ${CYAN}ncld scan${NC}            - Escanear archivos"
+    echo ""
+    echo -e "  ${YELLOW}USUARIOS:${NC}"
+    echo -e "    ${CYAN}ncld user list${NC}                    - Listar usuarios"
+    echo -e "    ${CYAN}ncld user resetpass <usuario>${NC}     - Resetear contraseña"
+    echo -e "    ${CYAN}ncld user delete <usuario>${NC}        - Eliminar usuario"
+    echo -e "    ${CYAN}ncld user disable <usuario>${NC}       - Desactivar usuario"
+    echo -e "    ${CYAN}ncld user enable <usuario>${NC}        - Activar usuario"
+    echo ""
+    echo -e "  ${YELLOW}CERTIFICADO SSL:${NC}"
+    echo -e "    ${CYAN}ncld cert view${NC}       - Ver detalles del certificado"
+    echo -e "    ${CYAN}ncld cert renew${NC}      - Renovar certificado (365 días)"
+    echo ""
+    echo -e "  ${YELLOW}ACCESO Y NAVEGACIÓN:${NC}"
+    echo -e "    ${CYAN}ncld open [--local]${NC}  - Abrir en navegador (--local para localhost)"
+    echo -e "                         Por defecto abre URL remota de Tailscale"
+    echo ""
+    echo -e "  ${YELLOW}ACCESO REMOTO:${NC}"
+    echo -e "    Local HTTPS:         ${GREEN}https://localhost${NC}"
+    echo -e "    Remoto (Tailscale):  ${GREEN}https://diego-server.tail76df40.ts.net${NC}"
+    echo ""
+}
+
+# ---------- INICIAR ----------
+function start_nextcloud() {
+    print_header "Iniciando Nextcloud"
+    
+    if sudo systemctl start apache2 >/dev/null 2>&1; then
+        print_success "Apache iniciado"
+        sleep 1
+        
+        echo ""
+        print_info "Nextcloud disponible en:"
+        echo "  • Local HTTPS:        https://localhost"
+        echo "  • Remoto (Tailscale): https://$TAILSCALE_HOST"
+        echo ""
+        print_info "Nota: El certificado es autofirmado, es normal ver advertencia"
+    else
+        print_error "No se pudo iniciar Apache"
+        return 1
+    fi
+}
+
+# ---------- DETENER ----------
+function stop_nextcloud() {
+    print_header "Deteniendo Nextcloud"
+    
+    if sudo systemctl stop apache2 >/dev/null 2>&1; then
+        print_success "Nextcloud detenido"
+    else
+        print_error "No se pudo detener Nextcloud"
+        return 1
+    fi
+}
+
+# ---------- ESTADO ----------
+function status_nextcloud() {
+    print_header "Estado de Nextcloud"
+    sudo systemctl status apache2
+}
+
+# ---------- REINICIAR ----------
+function restart_nextcloud() {
+    print_header "Reiniciando Nextcloud"
+    
+    if sudo systemctl restart apache2 >/dev/null 2>&1; then
+        print_success "Apache reiniciado"
+    else
+        print_error "No se pudo reiniciar Apache"
+        return 1
+    fi
+}
+
+# ---------- LOGS ----------
+function show_logs() {
+    local lines="${1:-50}"
+    print_header "Últimos $lines errores de Apache"
+    sudo tail -n "$lines" "$APACHE_ERROR_LOG"
+}
+
+# ---------- CONFIGURACIÓN ----------
+function edit_config() {
+    print_header "Editando configuración de Nextcloud"
+    
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        print_error "Archivo de configuración no encontrado: $CONFIG_FILE"
+        return 1
+    fi
+    
+    ${EDITOR:-nano} "$CONFIG_FILE"
+}
+
+# ---------- ABRIR EN NAVEGADOR ----------
+function open_nextcloud() {
+    local url="https://$TAILSCALE_HOST"
+    local local_flag="${1:-}"
+    
+    if [[ "$local_flag" == "--local" ]]; then
+        url="https://localhost"
+    fi
+    
+    print_header "Abriendo Nextcloud"
+    print_info "URL: $url"
+    
+    if command -v xdg-open &> /dev/null; then
+        xdg-open "$url" 2>/dev/null || print_warning "No se pudo abrir el navegador"
+    elif command -v open &> /dev/null; then
+        open "$url" 2>/dev/null || print_warning "No se pudo abrir el navegador"
+    else
+        print_warning "No se encontró navegador. Accede manualmente a: $url"
+    fi
+}
+
+# ---------- GESTIÓN DE USUARIOS ----------
+function manage_users() {
+    local action="${1:-}"
+    local username="${2:-}"
+    
+    if [[ -z "$action" ]]; then
+        print_header "Gestión de usuarios"
+        echo -e "  ${YELLOW}Uso:${NC} ${CYAN}ncld user <comando> [usuario]${NC}"
+        echo ""
+        echo -e "  ${YELLOW}Comandos:${NC}"
+        echo -e "    ${CYAN}list${NC}                  - Listar usuarios"
+        echo -e "    ${CYAN}resetpass <usuario>${NC}   - Resetear contraseña de usuario"
+        echo -e "    ${CYAN}delete <usuario>${NC}      - Eliminar usuario"
+        echo -e "    ${CYAN}disable <usuario>${NC}     - Desactivar usuario"
+        echo -e "    ${CYAN}enable <usuario>${NC}      - Activar usuario"
+        return 0
+    fi
+    
+    case "$action" in
+        list)
+            print_header "Usuarios de Nextcloud"
+            sudo -u www-data "$NEXTCLOUD_DIR/occ" user:list
+            ;;
+        resetpass)
+            if [[ -z "$username" ]]; then
+                print_error "Debes especificar un usuario"
+                return 1
+            fi
+            print_header "Reseteando contraseña de $username"
+            sudo -u www-data "$NEXTCLOUD_DIR/occ" user:resetpassword "$username"
+            ;;
+        delete)
+            if [[ -z "$username" ]]; then
+                print_error "Debes especificar un usuario"
+                return 1
+            fi
+            print_header "Eliminando usuario $username"
+            sudo -u www-data "$NEXTCLOUD_DIR/occ" user:delete "$username"
+            print_success "Usuario eliminado"
+            ;;
+        disable)
+            if [[ -z "$username" ]]; then
+                print_error "Debes especificar un usuario"
+                return 1
+            fi
+            print_header "Desactivando usuario $username"
+            sudo -u www-data "$NEXTCLOUD_DIR/occ" user:disable "$username"
+            print_success "Usuario desactivado"
+            ;;
+        enable)
+            if [[ -z "$username" ]]; then
+                print_error "Debes especificar un usuario"
+                return 1
+            fi
+            print_header "Activando usuario $username"
+            sudo -u www-data "$NEXTCLOUD_DIR/occ" user:enable "$username"
+            print_success "Usuario activado"
+            ;;
+        *)
+            print_error "Comando desconocido: $action"
+            return 1
+            ;;
+    esac
+}
+
+# ---------- ESCANEAR ARCHIVOS ----------
+function scan_files() {
+    print_header "Escaneando archivos de Nextcloud"
+    print_info "Esto puede tomar un tiempo..."
+    sudo -u www-data "$NEXTCLOUD_DIR/occ" files:scan --all
+}
+
+# ---------- INFORMACIÓN DEL SISTEMA ----------
+function system_info() {
+    print_header "Información de Nextcloud"
+    
+    echo ""
+    print_info "Rutas:"
+    echo "  Directorio: $NEXTCLOUD_DIR"
+    echo "  Configuración: $CONFIG_FILE"
+    echo "  Datos: $NEXTCLOUD_DIR/data"
+    
+    echo ""
+    print_info "Acceso:"
+    echo "  Local HTTPS:        https://localhost"
+    echo "  Remoto (Tailscale): https://$TAILSCALE_HOST"
+    
+    echo ""
+    print_info "Certificado SSL:"
+    echo "  Certificado: /etc/ssl/certs/diego-server.crt"
+    echo "  Clave: /etc/ssl/private/diego-server.key"
+    echo "  Válido por: 365 días"
+    
+    echo ""
+    print_info "Estado de Apache:"
+    if sudo systemctl is-active apache2 >/dev/null 2>&1; then
+        print_success "Apache activo"
+    else
+        print_error "Apache inactivo"
+    fi
+}
+
+# ---------- GESTIÓN DE CERTIFICADO ----------
+function manage_cert() {
+    local action="${1:-}"
+    
+    if [[ -z "$action" ]]; then
+        print_header "Gestión de certificado SSL"
+        echo -e "  ${YELLOW}Uso:${NC} ${CYAN}ncld cert <comando>${NC}"
+        echo ""
+        echo -e "  ${YELLOW}Comandos:${NC}"
+        echo -e "    ${CYAN}view${NC}    - Ver detalles del certificado actual"
+        echo -e "    ${CYAN}renew${NC}   - Renovar certificado (365 días)"
+        return 0
+    fi
+    
+    case "$action" in
+        view)
+            print_header "Detalles del certificado"
+            sudo openssl x509 -in /etc/ssl/certs/diego-server.crt -text -noout
+            ;;
+        renew)
+            print_header "Renovando certificado SSL"
+            sudo openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+                -keyout /etc/ssl/private/diego-server.key \
+                -out /etc/ssl/certs/diego-server.crt \
+                -subj "/C=ES/ST=Spain/L=Spain/O=Personal/CN=$TAILSCALE_HOST"
+            
+            sudo chmod 644 /etc/ssl/private/diego-server.key
+            sudo systemctl restart apache2 >/dev/null 2>&1
+            
+            print_success "Certificado renovado y Apache reiniciado"
+            ;;
+        *)
+            print_error "Comando desconocido: $action"
+            return 1
+            ;;
+    esac
+}
+
+# ---------- MAIN ----------
+function main() {
+    local command="${1:-}"
+    
+    if [[ -z "$command" ]]; then
+        help_menu
+        return 0
+    fi
+    
+    case "$command" in
+        on)
+            start_nextcloud
+            ;;
+        off)
+            stop_nextcloud
+            ;;
+        status)
+            status_nextcloud
+            ;;
+        restart)
+            restart_nextcloud
+            ;;
+        logs)
+            show_logs "${2:-50}"
+            ;;
+        config)
+            edit_config
+            ;;
+        open)
+            open_nextcloud "${2:-}"
+            ;;
+        user)
+            manage_users "${2:-}" "${3:-}"
+            ;;
+        scan)
+            scan_files
+            ;;
+        info)
+            system_info
+            ;;
+        cert)
+            manage_cert "${2:-}"
+            ;;
+        -h|--help|help)
+            help_menu
+            ;;
+        *)
+            print_error "Comando desconocido: $command"
+            echo "Ejecuta 'ncld help' para ver la documentación"
+            return 1
+            ;;
+    esac
+}
+
+main "$@"
